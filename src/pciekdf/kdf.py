@@ -66,7 +66,7 @@ def parse_key_set(entry):
     """Fold one IDE key set entry keeping identifiers contiguous."""
     if not isinstance(entry, dict) or set(entry) != ENTRY_FIELDS:
         raise ValueError(ERROR)
-    epoch = str(entry["epoch"])
+    epoch = _hex(entry["epoch"], 4)
     if not isinstance(entry["keys"], (list, tuple)):
         raise ValueError(ERROR)
     if not 1 <= len(entry["keys"]) <= MAX_KEYS:
@@ -76,42 +76,48 @@ def parse_key_set(entry):
         if not isinstance(item, dict) or set(item) != KEY_FIELDS:
             raise ValueError(ERROR)
         ident = _count(item["id"], MAX_KEYS - 1)
-        if ident < 0:
+        # The identifier must equal the item's position, so the ids are
+        # exactly 0, 1, ..., n-1 with no gaps or reordering.
+        if ident != position:
             raise ValueError(ERROR)
         materials.append(_hex(item["material"], 64))
     return {"epoch": epoch, "materials": materials}
 
 
 def derive(root, salt, label, epoch, key_id):
-    """Derive one data key for a key set slot."""
+    """Derive one key for a key set slot, binding every discriminator."""
     root_key = _hex(root, 64)
     salt_key = _hex(salt, 32)
     epoch_text = _hex(epoch, 4)
     ident = _count(key_id, MAX_KEYS - 1)
     if label not in LABELS:
         raise ValueError(ERROR)
+    slot = "%02x" % ident
     material = "|".join(
-        ("pcie-ide", "%x" % ident, root_key, salt_key)
+        ("pcie-ide", label, epoch_text, slot, root_key, salt_key)
     )
     return hashlib.sha256(material.encode("ascii")).hexdigest()
 
 
 def segment_keys(entry, root, salt):
-    """Expand a key set into its per-slot keys."""
+    """Expand a key set into its per-slot keys addressed by two-digit hex."""
     folded = parse_key_set(entry)
     keys = {}
     for ident, _material in enumerate(folded["materials"]):
-        keys[ident] = derive(root, salt, "data", folded["epoch"], ident)
+        slot = "%02x" % ident
+        keys[slot] = derive(root, salt, "data", folded["epoch"], ident)
     return {"keys": keys, "count": len(keys)}
 
 
 def initial_value(key_id, direction, counter):
-    """Build the packet IV for one direction and counter."""
+    """Build the packet IV for one direction, slot and counter."""
     ident = _count(key_id, MAX_KEYS - 1)
     if direction not in DIRECTIONS:
         raise ValueError(ERROR)
     tick = _count(counter, MAX_COUNTER)
-    material = "|".join(("iv", "%08x" % tick, "%02x" % ident))
+    material = "|".join(
+        ("iv", direction, "%02x" % ident, "%08x" % tick)
+    )
     return hashlib.sha256(material.encode("ascii")).hexdigest()[:16]
 
 
@@ -150,7 +156,9 @@ def run_arm(request, policy=DEFAULT_POLICY):
     try:
         root = _hex(request["root"], 64)
         salt = _hex(request["salt"], 32)
-        if policy == "strict" and len(entry["materials"]) < 1:
+        # Strict loading provisions exactly two slots; relaxed keeps the
+        # key-set budget of one to four.
+        if policy == "strict" and len(entry["materials"]) != 2:
             raise ValueError(ERROR)
     except (ValueError, TypeError):
         return _reject("root", "root_invalid")
